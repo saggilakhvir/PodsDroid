@@ -127,11 +127,12 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
     private val audioManager = app.getSystemService(AudioManager::class.java)
     private val powerManager = app.getSystemService(PowerManager::class.java)
     private val scanner = PodsScanner(app)
-    private var savedVolumeBeforeDuck: Int? = null
+    private val duckLock = Any()
+    @Volatile private var savedVolumeBeforeDuck: Int? = null
     private var duckFadeJob: Job? = null
     private var duckSafetyJob: Job? = null
     private var duckWakeLock: PowerManager.WakeLock? = null
-    private var duckStartedElapsedMs: Long = 0L
+    @Volatile private var duckStartedElapsedMs: Long = 0L
     private var prevInEarCount: Int? = null
     private var pausedByEarDetection = false
 
@@ -598,14 +599,25 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             launch {
                 conn.state.collect { s ->
                     _control.update { it.copy(connectionState = s) }
-                    // Retry once after a short delay if initial auto-connect raced with ACL setup.
-                    if (s is AapConnectionState.Failed && !manuallyDisconnected &&
-                        _settings.value.autoConnectControlChannel && !autoRetryUsed
-                    ) {
-                        autoRetryUsed = true
-                        scheduleAutoReconnect(delayMs = 2_000L)
-                    } else if (s is AapConnectionState.Connected) {
-                        autoRetryUsed = false
+                    when (s) {
+                        is AapConnectionState.Connected -> {
+                            autoRetryUsed = false
+                            updateMonitorNotification(s.deviceName)
+                        }
+                        is AapConnectionState.Failed -> {
+                            PodsMonitorService.stop(getApplication())
+                            // Retry once after a short delay if initial auto-connect raced with ACL setup.
+                            if (!manuallyDisconnected &&
+                                _settings.value.autoConnectControlChannel && !autoRetryUsed
+                            ) {
+                                autoRetryUsed = true
+                                scheduleAutoReconnect(delayMs = 2_000L)
+                            }
+                        }
+                        AapConnectionState.Disconnected -> {
+                            PodsMonitorService.stop(getApplication())
+                        }
+                        AapConnectionState.Connecting -> Unit
                     }
                 }
             }
@@ -620,10 +632,24 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         conn.connect()
     }
 
+    private fun updateMonitorNotification(deviceName: String? = null) {
+        val cs = _control.value.connectionState as? AapConnectionState.Connected ?: return
+        val name = deviceName ?: cs.deviceName
+        val s = _aapOverlayStatus.value ?: scanner.status.value
+        val parts = mutableListOf<String>()
+        s?.left?.let { parts += "L $it%" }
+        s?.right?.let { parts += "R $it%" }
+        s?.case?.let { parts += "Case $it%" }
+        _control.value.noiseMode?.let { parts += it.shortLabel }
+        val summary = if (parts.isNotEmpty()) parts.joinToString(" • ") else "Connected • monitoring active"
+        PodsMonitorService.startOrUpdate(getApplication(), name, summary)
+    }
+
     fun disconnectControlChannel(manual: Boolean = true) {
         if (manual) manuallyDisconnected = true
         reconnectJob?.cancel()
         restoreDuckedVolume()
+        PodsMonitorService.stop(getApplication())
         prevInEarCount = null
         pausedByEarDetection = false
         aapObserverJob?.cancel()
@@ -741,6 +767,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             cachedBattery = next
             prefs.saveCachedBattery(next)
             PodsWidgetProvider.updateAll(getApplication())
+            updateMonitorNotification(name)
         }
     }
 
@@ -777,24 +804,33 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun fadeStreamVolumeTo(target: Int, durationMs: Long, steps: Int = 8) {
-        val am = audioManager ?: return
+        val am = audioManager ?: run {
+            releaseDuckWakeLock()
+            return
+        }
         duckFadeJob?.cancel()
         val start = am.getStreamVolume(AudioManager.STREAM_MUSIC)
         if (start == target) {
             refreshMediaVolumeState()
+            releaseDuckWakeLock()
             return
         }
         duckFadeJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val stepDelay = (durationMs / steps).coerceAtLeast(16L)
-            for (i in 1..steps) {
-                val next = start + ((target - start) * i / steps)
-                runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0) }
+            try {
+                val stepDelay = (durationMs / steps).coerceAtLeast(16L)
+                for (i in 1..steps) {
+                    val next = start + ((target - start) * i / steps)
+                    runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0) }
+                    refreshMediaVolumeState()
+                    delay(stepDelay)
+                }
+                // Guarantee exact target value on the final step.
+                runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
                 refreshMediaVolumeState()
-                delay(stepDelay)
+                android.util.Log.d("PodsDroid", "CA fade complete: $start -> $target")
+            } finally {
+                releaseDuckWakeLock()
             }
-            // Guarantee exact target value on the final step.
-            runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
-            refreshMediaVolumeState()
         }
     }
 
@@ -804,40 +840,63 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         duckSafetyJob?.cancel()
         duckSafetyJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             delay(2_000L)
-            restoreDuckedVolume()
+            restoreDuckedVolume(fromSafetyTimer = true)
         }
     }
 
     private fun duckMediaVolume() {
         val am = audioManager ?: return
-        duckFadeJob?.cancel()
-        if (savedVolumeBeforeDuck == null) {
-            val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (current <= 1) return
-            savedVolumeBeforeDuck = current
-            val ducked = (current * 0.15f).toInt().coerceAtLeast(1)
+        val ducked: Int
+        val original: Int
+        var newlyDucked = false
+        synchronized(duckLock) {
+            duckFadeJob?.cancel()
+            if (savedVolumeBeforeDuck == null) {
+                val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (current <= 1) return
+                savedVolumeBeforeDuck = current
+                original = current
+                ducked = (current * 0.15f).toInt().coerceAtLeast(1)
+                newlyDucked = true
+            } else {
+                original = savedVolumeBeforeDuck ?: return
+                ducked = (original * 0.15f).toInt().coerceAtLeast(1)
+            }
+            refreshDuckSafetyTimer()
+        }
+        if (newlyDucked) {
             // Instant 0 ms drop when speech is detected (works identically when locked).
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            android.util.Log.d("PodsDroid", "CA duck: $original -> $ducked (max=$maxVol)")
             runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, ducked, 0) }
             _control.update {
                 it.copy(
                     isSpeakingDucked = true,
                     mediaVolumePercent = toVolumePercent(ducked),
-                    volumeBeforeDuckPercent = toVolumePercent(current),
+                    volumeBeforeDuckPercent = toVolumePercent(original),
                 )
             }
         }
-        refreshDuckSafetyTimer()
     }
 
-    private fun restoreDuckedVolume() {
-        duckSafetyJob?.cancel()
-        duckSafetyJob = null
-        val saved = savedVolumeBeforeDuck ?: run {
+    private fun restoreDuckedVolume(fromSafetyTimer: Boolean = false) {
+        val saved: Int?
+        synchronized(duckLock) {
+            // Never cancel duckSafetyJob from within itself; just clear the reference.
+            if (!fromSafetyTimer) {
+                duckSafetyJob?.cancel()
+            }
+            duckSafetyJob = null
+            saved = savedVolumeBeforeDuck
+            savedVolumeBeforeDuck = null
+            duckStartedElapsedMs = 0L
+        }
+        if (saved == null) {
             releaseDuckWakeLock()
             return
         }
-        savedVolumeBeforeDuck = null
-        duckStartedElapsedMs = 0L
+        val interactive = powerManager?.isInteractive != false
+        android.util.Log.d("PodsDroid", "CA restore: -> $saved (fromTimer=$fromSafetyTimer, interactive=$interactive)")
         _control.update {
             it.copy(
                 isSpeakingDucked = false,
@@ -845,14 +904,14 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         // When screen is locked/off, restore immediately in one call so OEM Doze can never stall a fade.
-        if (powerManager?.isInteractive == false) {
+        if (!interactive) {
             duckFadeJob?.cancel()
             runCatching { audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0) }
             refreshMediaVolumeState()
             releaseDuckWakeLock()
         } else {
+            // WakeLock is released in fadeStreamVolumeTo's finally block once the fade finishes.
             fadeStreamVolumeTo(saved, durationMs = 420L, steps = 10)
-            releaseDuckWakeLock()
         }
     }
 
@@ -892,7 +951,8 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             is AapEvent.ConversationAwarenessSpeaking -> {
                 when (event.stateCode) {
                     1, 2 -> duckMediaVolume()
-                    3, 4, 5, 6, 7 -> if (savedVolumeBeforeDuck != null) refreshDuckSafetyTimer()
+                    3 -> restoreDuckedVolume()
+                    4, 5, 6, 7 -> if (savedVolumeBeforeDuck != null) refreshDuckSafetyTimer()
                     8, 9 -> restoreDuckedVolume()
                 }
             }
@@ -1034,11 +1094,13 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         val am = audioManager ?: return
         val clamped = percent.coerceIn(0, 100)
         // User explicitly took control of volume — cancel any pending duck restore.
-        duckFadeJob?.cancel()
-        duckSafetyJob?.cancel()
-        duckSafetyJob = null
-        savedVolumeBeforeDuck = null
-        duckStartedElapsedMs = 0L
+        synchronized(duckLock) {
+            duckFadeJob?.cancel()
+            duckSafetyJob?.cancel()
+            duckSafetyJob = null
+            savedVolumeBeforeDuck = null
+            duckStartedElapsedMs = 0L
+        }
         releaseDuckWakeLock()
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val raw = ((clamped / 100f) * max).toInt().coerceIn(0, max)

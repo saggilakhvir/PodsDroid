@@ -50,7 +50,17 @@ class MainActivity : ComponentActivity() {
         val initiallyGranted = arePermissionsGranted()
         viewModel.onPermissionsResult(initiallyGranted)
         if (!initiallyGranted) {
-            permissionLauncher.launch(requiredPermissions)
+            val toRequest = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                requiredPermissions + Manifest.permission.POST_NOTIFICATIONS
+            } else {
+                requiredPermissions
+            }
+            permissionLauncher.launch(toRequest)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            // Optional notification permission for the silent foreground monitoring notification.
+            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         }
 
         setContent {

@@ -11,6 +11,8 @@ PodsDroid is built to respect your privacy. We do not collect, store, sell, or s
 
 ## Permissions Used
 - **Nearby devices (`BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`)** on Android 12+ — used solely to detect nearby AirPods battery broadcasts (`neverForLocation`) and connect to your paired headset over Bluetooth.
+- **Notifications (`POST_NOTIFICATIONS`, optional)** on Android 13+ — used only to show a silent ongoing notification while connected so Android keeps Conversation Awareness, automatic ear-detection play/pause, and live battery updates active when your phone is locked or in the background.
+- **Foreground service (`FOREGROUND_SERVICE_CONNECTED_DEVICE`) & wake lock (`WAKE_LOCK`)** — keeps the local Bluetooth control connection alive while monitoring your connected headset and ensures Conversation Awareness restores your media volume reliably when the screen is off.
 - **Location (`ACCESS_FINE_LOCATION`)** on Android 10–11 only — required by older Android OS versions to perform Bluetooth LE scanning. PodsDroid never reads, saves, or transmits your GPS location.
 
 ## Third-Party Services
