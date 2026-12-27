@@ -15,7 +15,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.launch
@@ -56,8 +59,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -325,54 +326,14 @@ fun OverviewScreen(
                 }
             }
 
-            // Interactive draggable media volume slider
-            Spacer(Modifier.height(10.dp))
-            var isDraggingVol by remember { mutableStateOf(false) }
-            var dragVolValue by remember { mutableFloatStateOf(state.control.mediaVolumePercent.toFloat()) }
-            val displayedVol = if (isDraggingVol) dragVolValue else state.control.mediaVolumePercent.toFloat()
-            val volColor by animateColorAsState(
-                targetValue = if (state.control.isSpeakingDucked && !isDraggingVol) PodsColors.Amber
-                else MaterialTheme.colorScheme.primary,
-                animationSpec = tween(200),
-                label = "volColor",
+            // Interactive sleek pill volume slider (supports drag & tap-to-jump)
+            Spacer(Modifier.height(14.dp))
+            InteractiveVolumeSlider(
+                percent = state.control.mediaVolumePercent,
+                isDucked = state.control.isSpeakingDucked,
+                isDark = isDark,
+                onPercentChange = onSetVolumePercent,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Volume",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Slider(
-                    value = displayedVol.coerceIn(0f, 100f),
-                    onValueChange = { v ->
-                        isDraggingVol = true
-                        dragVolValue = v
-                        onSetVolumePercent(v.roundToInt())
-                    },
-                    onValueChangeFinished = {
-                        isDraggingVol = false
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    valueRange = 0f..100f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = volColor,
-                        activeTrackColor = volColor,
-                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "${displayedVol.roundToInt()}%",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (state.control.isSpeakingDucked && !isDraggingVol) PodsColors.Amber
-                    else MaterialTheme.colorScheme.onSurface,
-                )
-            }
 
             if (status == null && !isConnected) {
                 Spacer(Modifier.height(10.dp))
@@ -723,6 +684,202 @@ private fun HeroShowcaseStage(
                     .padding(start = 24.dp, top = 8.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun InteractiveVolumeSlider(
+    percent: Int,
+    isDucked: Boolean,
+    isDark: Boolean,
+    onPercentChange: (Int) -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    var isDragging by remember { mutableStateOf(false) }
+    var dragPercent by remember { mutableFloatStateOf(percent.toFloat()) }
+    var lastHapticBucket by remember { mutableStateOf(percent / 10) }
+
+    val targetPct = if (isDragging) dragPercent else percent.toFloat()
+    val animatedPct by animateFloatAsState(
+        targetValue = targetPct.coerceIn(0f, 100f),
+        animationSpec = if (isDragging) tween(0) else spring(stiffness = Spring.StiffnessMediumLow),
+        label = "volFill",
+    )
+    val trackHeight by animateFloatAsState(
+        targetValue = if (isDragging) 14f else 10f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "volTrackH",
+    )
+    val thumbSize by animateFloatAsState(
+        targetValue = if (isDragging) 26f else 21f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "volThumbSize",
+    )
+    val pctScale by animateFloatAsState(
+        targetValue = if (isDragging) 1.12f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "volPctScale",
+    )
+    val startColor by animateColorAsState(
+        targetValue = when {
+            isDucked && !isDragging -> Color(0xFFF59E0B)
+            isDark -> Color(0xFF2563EB)
+            else -> Color(0xFF0052FF)
+        },
+        animationSpec = tween(220),
+        label = "volStart",
+    )
+    val endColor by animateColorAsState(
+        targetValue = when {
+            isDucked && !isDragging -> Color(0xFFFBBF24)
+            isDark -> Color(0xFF60A5FA)
+            else -> Color(0xFF3B82F6)
+        },
+        animationSpec = tween(220),
+        label = "volEnd",
+    )
+
+    fun emitPercent(raw: Float) {
+        val clamped = raw.coerceIn(0f, 100f)
+        dragPercent = clamped
+        val rounded = clamped.roundToInt()
+        val bucket = rounded / 10
+        if (bucket != lastHapticBucket || rounded == 0 || rounded == 100) {
+            if (rounded != lastHapticBucket * 10 || bucket != lastHapticBucket) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                lastHapticBucket = bucket
+            }
+        }
+        onPercentChange(rounded)
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Minimal speaker icon scaled subtly with volume
+        Canvas(modifier = Modifier.size(18.dp)) {
+            val ink = if (isDucked && !isDragging) PodsColors.Amber else endColor
+            val w = size.width
+            val h = size.height
+            val body = androidx.compose.ui.graphics.Path().apply {
+                moveTo(w * 0.14f, h * 0.36f)
+                lineTo(w * 0.36f, h * 0.36f)
+                lineTo(w * 0.60f, h * 0.16f)
+                lineTo(w * 0.60f, h * 0.84f)
+                lineTo(w * 0.36f, h * 0.64f)
+                lineTo(w * 0.14f, h * 0.64f)
+                close()
+            }
+            drawPath(body, color = ink)
+            if (animatedPct > 5f) {
+                drawArc(
+                    color = ink,
+                    startAngle = -50f,
+                    sweepAngle = 100f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.44f, h * 0.28f),
+                    size = androidx.compose.ui.geometry.Size(w * 0.36f, h * 0.44f),
+                    style = Stroke(width = 2.6f, cap = StrokeCap.Round),
+                )
+            }
+            if (animatedPct > 55f) {
+                drawArc(
+                    color = ink.copy(alpha = 0.72f),
+                    startAngle = -50f,
+                    sweepAngle = 100f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.44f, h * 0.14f),
+                    size = androidx.compose.ui.geometry.Size(w * 0.56f, h * 0.72f),
+                    style = Stroke(width = 2.4f, cap = StrokeCap.Round),
+                )
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .height(34.dp)
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        emitPercent((offset.x / width) * 100f)
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            isDragging = true
+                            val width = size.width.toFloat().coerceAtLeast(1f)
+                            emitPercent((offset.x / width) * 100f)
+                        },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            val width = size.width.toFloat().coerceAtLeast(1f)
+                            emitPercent((change.position.x / width) * 100f)
+                        },
+                    )
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            val fraction = (animatedPct / 100f).coerceIn(0f, 1f)
+            val usableWidth = (maxWidth - thumbSize.dp).coerceAtLeast(0.dp)
+            val thumbOffset = usableWidth * fraction
+
+            // Track background
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(trackHeight.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            )
+            // Gradient filled track
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction.coerceAtLeast(0.02f))
+                    .height(trackHeight.dp)
+                    .clip(CircleShape)
+                    .background(Brush.horizontalGradient(listOf(startColor, endColor))),
+            )
+            // Sleek circular glowing knob
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(thumbSize.dp)
+                    .shadow(
+                        elevation = if (isDragging) 10.dp else 4.dp,
+                        shape = CircleShape,
+                        ambientColor = startColor.copy(alpha = 0.45f),
+                        spotColor = startColor.copy(alpha = 0.55f),
+                    )
+                    .clip(CircleShape)
+                    .background(Color.White),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(if (isDragging) 10.dp else 7.dp)
+                        .clip(CircleShape)
+                        .background(endColor),
+                )
+            }
+        }
+
+        Text(
+            text = "${animatedPct.roundToInt()}%",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+            color = if (isDucked && !isDragging) PodsColors.Amber else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.graphicsLayer {
+                scaleX = pctScale
+                scaleY = pctScale
+            },
+        )
     }
 }
 
