@@ -984,6 +984,28 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setMediaVolumePercent(percent: Int) {
+        val am = audioManager ?: return
+        val clamped = percent.coerceIn(0, 100)
+        // User explicitly took control of volume — cancel any pending duck restore.
+        duckFadeJob?.cancel()
+        duckSafetyJob?.cancel()
+        duckSafetyJob = null
+        savedVolumeBeforeDuck = null
+        duckStartedElapsedMs = 0L
+        releaseDuckWakeLock()
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val raw = ((clamped / 100f) * max).toInt().coerceIn(0, max)
+        runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, raw, 0) }
+        _control.update {
+            it.copy(
+                isSpeakingDucked = false,
+                mediaVolumePercent = clamped,
+                volumeBeforeDuckPercent = null,
+            )
+        }
+    }
+
     fun setNoiseMode(mode: NoiseMode) {
         if (_settings.value.demoMode) {
             _demoNoiseMode.value = mode

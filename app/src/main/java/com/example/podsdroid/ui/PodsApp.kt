@@ -170,6 +170,7 @@ fun PodsApp(
                         onRescan = viewModel::rescan,
                         onConnectControl = viewModel::connectControlChannel,
                         onSelectNoiseMode = viewModel::setNoiseMode,
+                        onSetVolumePercent = viewModel::setMediaVolumePercent,
                         onEnableOneBudAnc = { viewModel.setOneBudAnc(true) },
                         onEnableDemo = { viewModel.updateDemoMode(true) },
                         onOpenControls = { selectedTab = 1 },

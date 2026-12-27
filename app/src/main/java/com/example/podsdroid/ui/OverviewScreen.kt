@@ -56,11 +56,14 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -85,6 +88,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.podsdroid.AapConnectionState
 import com.example.podsdroid.AirPodsFormFactor
 import com.example.podsdroid.NoiseMode
@@ -101,6 +105,7 @@ fun OverviewScreen(
     onRescan: () -> Unit,
     onConnectControl: () -> Unit,
     onSelectNoiseMode: (NoiseMode) -> Unit,
+    onSetVolumePercent: (Int) -> Unit,
     onEnableOneBudAnc: () -> Unit,
     onEnableDemo: () -> Unit,
     onOpenControls: () -> Unit,
@@ -320,48 +325,52 @@ fun OverviewScreen(
                 }
             }
 
-            // Live media volume meter
-            Spacer(Modifier.height(12.dp))
+            // Interactive draggable media volume slider
+            Spacer(Modifier.height(10.dp))
+            var isDraggingVol by remember { mutableStateOf(false) }
+            var dragVolValue by remember { mutableFloatStateOf(state.control.mediaVolumePercent.toFloat()) }
+            val displayedVol = if (isDraggingVol) dragVolValue else state.control.mediaVolumePercent.toFloat()
+            val volColor by animateColorAsState(
+                targetValue = if (state.control.isSpeakingDucked && !isDraggingVol) PodsColors.Amber
+                else MaterialTheme.colorScheme.primary,
+                animationSpec = tween(200),
+                label = "volColor",
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = "Volume",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(6.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                ) {
-                    val volFrac by animateFloatAsState(
-                        targetValue = (state.control.mediaVolumePercent / 100f).coerceIn(0f, 1f),
-                        animationSpec = tween(180),
-                        label = "volFrac",
-                    )
-                    val volColor by animateColorAsState(
-                        targetValue = if (state.control.isSpeakingDucked) PodsColors.Amber else MaterialTheme.colorScheme.primary,
-                        animationSpec = tween(200),
-                        label = "volColor",
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(volFrac)
-                            .height(6.dp)
-                            .clip(CircleShape)
-                            .background(volColor),
-                    )
-                }
+                Slider(
+                    value = displayedVol.coerceIn(0f, 100f),
+                    onValueChange = { v ->
+                        isDraggingVol = true
+                        dragVolValue = v
+                        onSetVolumePercent(v.roundToInt())
+                    },
+                    onValueChangeFinished = {
+                        isDraggingVol = false
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    valueRange = 0f..100f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = volColor,
+                        activeTrackColor = volColor,
+                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
                 Text(
-                    text = "${state.control.mediaVolumePercent}%",
+                    text = "${displayedVol.roundToInt()}%",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (state.control.isSpeakingDucked) PodsColors.Amber else MaterialTheme.colorScheme.onSurface,
+                    color = if (state.control.isSpeakingDucked && !isDraggingVol) PodsColors.Amber
+                    else MaterialTheme.colorScheme.onSurface,
                 )
             }
 
