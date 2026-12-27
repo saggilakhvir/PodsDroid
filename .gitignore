@@ -1,0 +1,18 @@
+# Gradle / build outputs
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+
+# Local SDK & IDE files
+local.properties
+.idea/
+.kotlin/
+*.iml
+.DS_Store
+
+# Signing keys (never commit secrets)
+*.jks
+*.keystore
+keystore.properties
