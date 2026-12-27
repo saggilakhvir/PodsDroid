@@ -154,6 +154,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
     private var aapObserverJob: Job? = null
     private var reconnectJob: Job? = null
     private var manuallyDisconnected = false
+    private var autoRetryUsed = false
     private var cachedBattery: CachedBattery = prefs.loadCachedBattery()
     private var lastPodOrder: List<BatteryComponent> = listOf(BatteryComponent.LEFT, BatteryComponent.RIGHT)
 
@@ -349,6 +350,25 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         refreshSystemAudioStatus()
         refreshMediaVolumeState()
         registerSpatializerListener()
+
+        // Immediately hydrate UI from last-known cached battery so frame 1 shows saved stats.
+        if (cachedBattery.left != null || cachedBattery.right != null || cachedBattery.case != null) {
+            _aapOverlayStatus.value = PodsStatus(
+                model = cachedBattery.modelNumber?.let(AirPodsModel::fromModelNumber) ?: AirPodsModel.UNKNOWN,
+                left = cachedBattery.left,
+                right = cachedBattery.right,
+                case = cachedBattery.case,
+                leftLive = false,
+                rightLive = false,
+                caseLive = false,
+                lastSeenMs = cachedBattery.updatedAtMs,
+            )
+            _control.update {
+                it.copy(
+                    modelNumber = cachedBattery.modelNumber ?: it.modelNumber,
+                )
+            }
+        }
 
         // Keep "last updated X seconds ago" fresh while UI is active.
         viewModelScope.launch {
@@ -558,6 +578,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         if (_settings.value.demoMode) return
         if (!_permissionsGranted.value || !_bluetoothEnabled.value) return
         manuallyDisconnected = false
+        autoRetryUsed = false
         reconnectJob?.cancel()
         val target = uiState.value.selectedDevice ?: run {
             _control.update {
@@ -574,7 +595,20 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         val conn = AapConnection(target.device, bluetoothManager?.adapter, viewModelScope, onEvent = ::handleAapEvent)
         aapConnection = conn
         aapObserverJob = viewModelScope.launch {
-            launch { conn.state.collect { s -> _control.update { it.copy(connectionState = s) } } }
+            launch {
+                conn.state.collect { s ->
+                    _control.update { it.copy(connectionState = s) }
+                    // Retry once after a short delay if initial auto-connect raced with ACL setup.
+                    if (s is AapConnectionState.Failed && !manuallyDisconnected &&
+                        _settings.value.autoConnectControlChannel && !autoRetryUsed
+                    ) {
+                        autoRetryUsed = true
+                        scheduleAutoReconnect(delayMs = 2_000L)
+                    } else if (s is AapConnectionState.Connected) {
+                        autoRetryUsed = false
+                    }
+                }
+            }
             launch { conn.noiseMode.collect { m -> _control.update { it.copy(noiseMode = m) } } }
             launch { conn.conversationAwareness.collect { v -> _control.update { it.copy(conversationAwareness = v) } } }
             launch { conn.adaptiveNoiseLevel.collect { v -> _control.update { it.copy(adaptiveNoiseLevel = v) } } }
@@ -596,7 +630,19 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         aapObserverJob = null
         aapConnection?.close()
         aapConnection = null
-        _aapOverlayStatus.value = null
+        // Mark cached readings as offline/last-seen instead of wiping them from Overview.
+        _aapOverlayStatus.update { cur ->
+            cur?.copy(
+                leftCharging = false,
+                rightCharging = false,
+                caseCharging = false,
+                leftLive = false,
+                rightLive = false,
+                caseLive = false,
+                leftInEar = false,
+                rightInEar = false,
+            )
+        }
         _control.update {
             it.copy(
                 connectionState = AapConnectionState.Disconnected,
