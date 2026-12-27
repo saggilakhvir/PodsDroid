@@ -461,7 +461,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             refreshMediaVolumeState()
             if (savedVolumeBeforeDuck != null &&
                 duckStartedElapsedMs > 0L &&
-                SystemClock.elapsedRealtime() - duckStartedElapsedMs >= 5_000L
+                SystemClock.elapsedRealtime() - duckStartedElapsedMs >= 2_000L
             ) {
                 restoreDuckedVolume()
             }
@@ -765,8 +765,8 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         runCatching {
             val wl = duckWakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PodsDroid:ConvAwareness")
                 .also { it.setReferenceCounted(false); duckWakeLock = it }
-            // Keep CPU awake briefly so the 5s restore fires reliably even when screen is locked.
-            wl.acquire(8_000L)
+            // Keep CPU awake briefly so the 2s restore fires reliably even when screen is locked.
+            wl.acquire(5_000L)
         }
     }
 
@@ -803,7 +803,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         acquireDuckWakeLock()
         duckSafetyJob?.cancel()
         duckSafetyJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            delay(5_000L)
+            delay(2_000L)
             restoreDuckedVolume()
         }
     }

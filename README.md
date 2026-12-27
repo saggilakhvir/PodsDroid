@@ -15,7 +15,7 @@ A sleek, Material 3 Android companion app for monitoring and controlling Apple A
   - Enforces iPhone-style **One-Bud ANC** locking when only one earbud is worn, with a one-tap unlock.
   - Strictly displays only features confirmed by your connected device's firmware (or standard Bluetooth battery for non-Apple headsets).
 - **Smart Audio Automation**
-  - **Conversation Awareness (`0x4B`)**: Instantly ducks media volume on speech detection and smoothly restores your exact previous volume after 5 seconds (or immediately on `0x08`/`0x09`).
+  - **Conversation Awareness (`0x4B`)**: Instantly ducks media volume on speech detection and smoothly restores your exact previous volume after 2 seconds (or immediately on `0x08`/`0x09`).
   - **Automatic Ear Detection Play/Pause**: Pauses playback only when both pods are removed and resumes automatically when reinserted (toggleable in Settings).
   - **Auto-Reconnect**: Automatically reconnects AAP when your AirPods pair/connect over Bluetooth or when returning to the app.
 - **System Audio Monitor**: Displays live Android **Spatial Audio** (`AudioManager.spatializer`), **Head Tracking**, **Dolby Atmos**, and **OReality/Dirac** status with a quick link to system Sound settings.

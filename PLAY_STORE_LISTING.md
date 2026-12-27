@@ -15,7 +15,7 @@
   > - Live Left, Right, and Charging Case battery percentages (1% precision over AAP when supported by your device, or BLE proximity fallback)
   > - Switch between Off, Noise Cancellation, Transparency, and Adaptive listening modes (shows only modes supported by your connected model)
   > - iPhone-style One-Bud ANC lock with one-tap enable
-  > - Conversation Awareness volume ducking with smooth 5-second auto-restore
+  > - Conversation Awareness volume ducking with smooth 2-second auto-restore
   > - Automatic play/pause when removing both earbuds and reinserting
   > - Live Android Spatial Audio, Head Tracking, and Dolby Atmos status monitor with quick link to system Sound settings
   > - Interactive Light & Dark UI with 3D hero banner, pod detail sheets, and resizable 4×1 home-screen widget
