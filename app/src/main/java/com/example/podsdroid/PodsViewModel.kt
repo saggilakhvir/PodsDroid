@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.media.AudioManager
 import android.media.Spatializer
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
@@ -56,6 +57,8 @@ data class ControlUiState(
     val modelNumber: String? = null,
     val manufacturer: String? = null,
     val isSpeakingDucked: Boolean = false,
+    val mediaVolumePercent: Int = 0,
+    val volumeBeforeDuckPercent: Int? = null,
     val logs: List<PacketLogEntry> = emptyList(),
 )
 
@@ -122,10 +125,13 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = PodsPreferences(app)
     private val bluetoothManager = app.getSystemService(BluetoothManager::class.java)
     private val audioManager = app.getSystemService(AudioManager::class.java)
+    private val powerManager = app.getSystemService(PowerManager::class.java)
     private val scanner = PodsScanner(app)
     private var savedVolumeBeforeDuck: Int? = null
     private var duckFadeJob: Job? = null
     private var duckSafetyJob: Job? = null
+    private var duckWakeLock: PowerManager.WakeLock? = null
+    private var duckStartedElapsedMs: Long = 0L
     private var prevInEarCount: Int? = null
     private var pausedByEarDetection = false
 
@@ -196,6 +202,12 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
                     val targetAddr = aapConnection?.device?.address ?: uiState.value.selectedDevice?.address
                     if (dev != null && dev.address == targetAddr) {
                         disconnectControlChannel(manual = false)
+                    }
+                }
+                VOLUME_CHANGED_ACTION -> {
+                    val stream = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+                    if (stream == AudioManager.STREAM_MUSIC) {
+                        refreshMediaVolumeState()
                     }
                 }
             }
@@ -325,6 +337,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(VOLUME_CHANGED_ACTION)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             app.registerReceiver(bluetoothReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -334,6 +347,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         refreshSystemAudioStatus()
+        refreshMediaVolumeState()
         registerSpatializerListener()
 
         // Keep "last updated X seconds ago" fresh while UI is active.
@@ -424,6 +438,13 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         _bluetoothEnabled.value = bluetoothManager?.adapter?.isEnabled == true
         if (isForeground) {
             refreshSystemAudioStatus()
+            refreshMediaVolumeState()
+            if (savedVolumeBeforeDuck != null &&
+                duckStartedElapsedMs > 0L &&
+                SystemClock.elapsedRealtime() - duckStartedElapsedMs >= 5_000L
+            ) {
+                restoreDuckedVolume()
+            }
             if (_permissionsGranted.value) {
                 refreshBondedDevices()
                 scheduleAutoReconnect(delayMs = 300L)
@@ -677,24 +698,65 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun toVolumePercent(raw: Int): Int {
+        val max = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 1
+        return ((raw.toFloat() / max.toFloat()) * 100f).toInt().coerceIn(0, 100)
+    }
+
+    private fun refreshMediaVolumeState() {
+        val am = audioManager ?: return
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        _control.update {
+            it.copy(
+                mediaVolumePercent = toVolumePercent(cur),
+                volumeBeforeDuckPercent = savedVolumeBeforeDuck?.let(::toVolumePercent),
+            )
+        }
+    }
+
+    private fun acquireDuckWakeLock() {
+        val pm = powerManager ?: return
+        runCatching {
+            val wl = duckWakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PodsDroid:ConvAwareness")
+                .also { it.setReferenceCounted(false); duckWakeLock = it }
+            // Keep CPU awake briefly so the 5s restore fires reliably even when screen is locked.
+            wl.acquire(8_000L)
+        }
+    }
+
+    private fun releaseDuckWakeLock() {
+        runCatching {
+            if (duckWakeLock?.isHeld == true) duckWakeLock?.release()
+        }
+    }
+
     private fun fadeStreamVolumeTo(target: Int, durationMs: Long, steps: Int = 8) {
         val am = audioManager ?: return
         duckFadeJob?.cancel()
         val start = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-        if (start == target) return
-        duckFadeJob = viewModelScope.launch {
+        if (start == target) {
+            refreshMediaVolumeState()
+            return
+        }
+        duckFadeJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val stepDelay = (durationMs / steps).coerceAtLeast(16L)
             for (i in 1..steps) {
                 val next = start + ((target - start) * i / steps)
                 runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0) }
+                refreshMediaVolumeState()
                 delay(stepDelay)
             }
+            // Guarantee exact target value on the final step.
+            runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
+            refreshMediaVolumeState()
         }
     }
 
     private fun refreshDuckSafetyTimer() {
+        duckStartedElapsedMs = SystemClock.elapsedRealtime()
+        acquireDuckWakeLock()
         duckSafetyJob?.cancel()
-        duckSafetyJob = viewModelScope.launch {
+        duckSafetyJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             delay(5_000L)
             restoreDuckedVolume()
         }
@@ -707,10 +769,16 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             if (current <= 1) return
             savedVolumeBeforeDuck = current
-            _control.update { it.copy(isSpeakingDucked = true) }
             val ducked = (current * 0.15f).toInt().coerceAtLeast(1)
-            // Instant 0 ms drop when speech is detected (no fade lag).
+            // Instant 0 ms drop when speech is detected (works identically when locked).
             runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, ducked, 0) }
+            _control.update {
+                it.copy(
+                    isSpeakingDucked = true,
+                    mediaVolumePercent = toVolumePercent(ducked),
+                    volumeBeforeDuckPercent = toVolumePercent(current),
+                )
+            }
         }
         refreshDuckSafetyTimer()
     }
@@ -718,10 +786,28 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
     private fun restoreDuckedVolume() {
         duckSafetyJob?.cancel()
         duckSafetyJob = null
-        val saved = savedVolumeBeforeDuck ?: return
+        val saved = savedVolumeBeforeDuck ?: run {
+            releaseDuckWakeLock()
+            return
+        }
         savedVolumeBeforeDuck = null
-        _control.update { it.copy(isSpeakingDucked = false) }
-        fadeStreamVolumeTo(saved, durationMs = 420L, steps = 10)
+        duckStartedElapsedMs = 0L
+        _control.update {
+            it.copy(
+                isSpeakingDucked = false,
+                volumeBeforeDuckPercent = null,
+            )
+        }
+        // When screen is locked/off, restore immediately in one call so OEM Doze can never stall a fade.
+        if (powerManager?.isInteractive == false) {
+            duckFadeJob?.cancel()
+            runCatching { audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0) }
+            refreshMediaVolumeState()
+            releaseDuckWakeLock()
+        } else {
+            fadeStreamVolumeTo(saved, durationMs = 420L, steps = 10)
+            releaseDuckWakeLock()
+        }
     }
 
     private fun dispatchMediaKey(keyCode: Int) {
@@ -1001,6 +1087,7 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
             savedVolumeBeforeDuck = null
             runCatching { audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0) }
         }
+        releaseDuckWakeLock()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             (spatializerListener as? Spatializer.OnSpatializerStateChangedListener)?.let { listener ->
                 runCatching { audioManager?.spatializer?.removeOnSpatializerStateChangedListener(listener) }
@@ -1010,5 +1097,10 @@ class PodsViewModel(app: Application) : AndroidViewModel(app) {
         scanner.stop()
         disconnectControlChannel()
         super.onCleared()
+    }
+
+    companion object {
+        private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
     }
 }

@@ -310,13 +310,59 @@ fun OverviewScreen(
                                 .clip(CircleShape)
                                 .background(PodsColors.Amber),
                         )
+                        val restoreLabel = state.control.volumeBeforeDuckPercent?.let { " → restoring $it%" } ?: ""
                         Text(
-                            text = "Conversation Awareness • volume lowered",
+                            text = "Speaking • Vol ${state.control.mediaVolumePercent}%$restoreLabel",
                             style = MaterialTheme.typography.labelLarge,
                             color = if (isDark) Color(0xFFFCD34D) else Color(0xFFB45309),
                         )
                     }
                 }
+            }
+
+            // Live media volume meter
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Volume",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(6.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                ) {
+                    val volFrac by animateFloatAsState(
+                        targetValue = (state.control.mediaVolumePercent / 100f).coerceIn(0f, 1f),
+                        animationSpec = tween(180),
+                        label = "volFrac",
+                    )
+                    val volColor by animateColorAsState(
+                        targetValue = if (state.control.isSpeakingDucked) PodsColors.Amber else MaterialTheme.colorScheme.primary,
+                        animationSpec = tween(200),
+                        label = "volColor",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(volFrac)
+                            .height(6.dp)
+                            .clip(CircleShape)
+                            .background(volColor),
+                    )
+                }
+                Text(
+                    text = "${state.control.mediaVolumePercent}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (state.control.isSpeakingDucked) PodsColors.Amber else MaterialTheme.colorScheme.onSurface,
+                )
             }
 
             if (status == null && !isConnected) {
